@@ -3,7 +3,7 @@
 This OpenClaw plugin records each agent run in [mcpd](https://mcpd.sh): what the agent was asked, each model call
 and tool call it made, the sub-agents it started, and what all of it cost.
 
-![A recorded run in mcpd: the turn, its model calls, two file reads and a sub-agent, with times, tokens and cost](https://raw.githubusercontent.com/loruorg/mcpd-openclaw/main/store/run.png)
+![A recorded run in mcpd: a turn with two file reads and a sub-agent, each model call and tool call on a time line, and the tokens of the selected call](https://raw.githubusercontent.com/loruorg/mcpd-openclaw/main/store/run.png)
 
 mcpd is open source. It runs on your own machine as one binary, or [hosted](https://mcpd.sh/app).
 
