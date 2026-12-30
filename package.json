@@ -54,7 +54,7 @@
     "mcpd-sdk": "^0.2.0"
   },
   "peerDependencies": {
-    "openclaw": ">=2026.12.0"
+    "openclaw": ">=2026.12.24"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.0",
@@ -70,11 +70,11 @@
       "clawhubSpec": "clawhub:openclaw-mcpd",
       "npmSpec": "openclaw-mcpd",
       "defaultChoice": "clawhub",
-      "minHostVersion": ">=2026.12.0"
+      "minHostVersion": ">=2026.12.24"
     },
     "compat": {
-      "pluginApi": ">=2026.12.0",
-      "minGatewayVersion": "2026.12.0"
+      "pluginApi": ">=2026.12.24",
+      "minGatewayVersion": "2026.12.24"
     },
     "build": {
       "openclawVersion": "2026.12.24"

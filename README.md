@@ -9,6 +9,8 @@ mcpd is open source. It runs on your own machine as one binary, or [hosted](http
 
 ## Install
 
+You need OpenClaw 2026.12.24 or later.
+
 1. Start mcpd, or take the endpoint and an ingest key from the hosted app:
 
    ```sh
