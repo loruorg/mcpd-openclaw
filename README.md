@@ -64,8 +64,9 @@ Turns of one chat share a thread, so mcpd shows them as a conversation. The trac
 
 Some things look different from what you may expect:
 
-- OpenClaw's own work around a turn, such as the notes it keeps before it shortens a session, is in the trace too,
-  with its tokens. It has no texts, because OpenClaw does not give them to plugins.
+- OpenClaw's own work around a turn is in the trace too, with its tokens: `memory` when it takes notes before it
+  shortens a session, `background_call` when it asks a model beside the turn. These have no texts, because OpenClaw does
+  not give them to plugins.
 - When OpenClaw shortens a session in the middle of a turn, the calls that it removed keep times, tokens and cost and
   can lose their texts.
 - A prompt over 256 KB loses its oldest messages. `openclaw.messages_left_out` on the call says how many.

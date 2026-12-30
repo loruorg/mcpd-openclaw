@@ -222,7 +222,8 @@ export class Recorder {
   modelStarted(event: ModelEvent): void {
     if (hidden(event)) return
     const run = this.#runs.get(event.runId)
-    const span = this.#child('model_generation', 'model_call', event, run, {
+    // OpenClaw also asks a model for its own ends, for example to name a session.
+    const span = this.#child('model_generation', run ? 'model_call' : 'background_call', event, run, {
       model: event.model,
       provider: event.provider,
       attributes: {

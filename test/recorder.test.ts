@@ -215,7 +215,8 @@ test('work of OpenClaw around a run stays in its trace', () => {
   recorder.modelEnded({ ...call(1, 40, 8), runId: 'title', usage: USAGE, trace: trace(8, 98) })
   assert.deepEqual([span(7).name, span(7).parentSpanId, span(7).isRoot], ['memory', id(1), false])
   assert.equal(span(7).correlation.sessionId, SESSION)
-  assert.deepEqual([span(8).parentSpanId, span(8).status, span(8).usage?.outputTokens], [id(1), 'ok', 40])
+  assert.deepEqual([span(8).name, span(8).parentSpanId, span(8).status], ['background_call', id(1), 'ok'])
+  assert.equal(span(8).usage?.outputTokens, 40)
 })
 
 test('answers of calls that follow each other at once go to their own call', () => {
