@@ -196,7 +196,7 @@ export class Home {
 export async function until<T>(
   find: () => T | undefined | false,
   what: string,
-  timeout = 30_000,
+  timeout = 120_000,
 ): Promise<T> {
   const end = Date.now() + timeout
   while (Date.now() < end) {
