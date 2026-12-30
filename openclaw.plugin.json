@@ -14,7 +14,7 @@
     "additionalProperties": false,
     "properties": {
       "endpoint": { "type": "string" },
-      "apiKey": { "type": "string" },
+      "apiKey": { "type": ["string", "object"] },
       "project": { "type": "string" },
       "content": { "type": "boolean" }
     }
