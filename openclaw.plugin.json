@@ -8,7 +8,9 @@
   "termsOfServiceUrl": "https://mcpd.sh/terms",
   "activation": { "onStartup": true },
   "contracts": { "conversationAccess": ["read"] },
-  "configContracts": { "secretInputs": { "paths": [{ "path": "apiKey", "expected": "string" }] } },
+  "configContracts": {
+    "secretInputs": { "paths": [{ "path": "apiKey", "expected": "string", "ownerKind": "capability" }] }
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

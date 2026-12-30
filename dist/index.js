@@ -1,4 +1,4 @@
-import { onInternalDiagnosticEvent } from 'openclaw/plugin-sdk/diagnostic-runtime';
+import { areDiagnosticsEnabledForProcess, onInternalDiagnosticEvent, } from 'openclaw/plugin-sdk/diagnostic-runtime';
 import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry';
 import { redactSensitiveText } from 'openclaw/plugin-sdk/security-runtime';
 import { connect } from "./client.js";
@@ -13,10 +13,6 @@ export default definePluginEntry({
         if (api.registrationMode !== 'full')
             return;
         const warn = (line) => api.logger.warn(`mcpd: ${line}`);
-        if (api.config.diagnostics?.enabled === false) {
-            warn('runs are not recorded: diagnostics.enabled is false in the config of OpenClaw. Set it to true.');
-            return;
-        }
         const settings = readSettings(api.pluginConfig, process.env);
         const { client, close } = connect(settings, api.runtime.version, warn);
         const recorder = new Recorder({
@@ -64,7 +60,15 @@ export default definePluginEntry({
             ],
             includePromptStats: false,
         });
-        api.on('llm_input', (event, context) => recorder.prompt(event, context));
+        let silent = false;
+        api.on('llm_input', (event, context) => {
+            // Someone can turn the events off and on while the Gateway runs.
+            const off = !areDiagnosticsEnabledForProcess();
+            if (off && !silent)
+                warn('runs are not recorded: diagnostics.enabled is false in the config of OpenClaw. Set it to true.');
+            silent = off;
+            recorder.prompt(event, context);
+        });
         api.on('after_tool_call', (event) => recorder.toolContent(event));
         api.on('agent_end', (event) => recorder.agentEnded(event));
         let closing;
