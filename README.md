@@ -18,7 +18,7 @@ mcpd is open source. It runs on your own machine as one binary, or [hosted](http
 2. Install the plugin. OpenClaw asks you to confirm the source, and to let the plugin read conversations:
 
    ```sh
-   openclaw plugins install git:github.com/loruorg/mcpd-openclaw@v0.1.0
+   openclaw plugins install git:github.com/loruorg/mcpd-openclaw
    ```
 
 3. Send your agent a message, then open http://localhost:4317.
@@ -32,12 +32,12 @@ openclaw config set plugins.entries.mcpd.config.endpoint https://api.mcpd.sh
 openclaw config set plugins.entries.mcpd.config.apiKey YOUR_INGEST_KEY
 ```
 
-| Setting | Variable | Default |
-| --- | --- | --- |
-| `endpoint` | `MCPD_ENDPOINT` | `http://localhost:4317` |
-| `apiKey` | `MCPD_API_KEY` | none |
-| `project` | `MCPD_PROJECT` | `default` |
-| `content` | `MCPD_CAPTURE_PAYLOADS` | `true` |
+| Setting    | Variable                | Default                 |
+| ---------- | ----------------------- | ----------------------- |
+| `endpoint` | `MCPD_ENDPOINT`         | `http://localhost:4317` |
+| `apiKey`   | `MCPD_API_KEY`          | none                    |
+| `project`  | `MCPD_PROJECT`          | `default`               |
+| `content`  | `MCPD_CAPTURE_PAYLOADS` | `true`                  |
 
 A setting wins over its variable. The variables belong in the environment of the Gateway, for example in
 `~/.openclaw/.env`. `apiKey` also takes a [SecretRef](https://docs.openclaw.ai/gateway/secrets).

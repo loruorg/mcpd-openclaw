@@ -1,9 +1,12 @@
+import { mask } from "./identity.js";
 import { cut, proseOf, Transcript } from "./transcript.js";
 import { costOf, usageOf } from "./usage.js";
 /** Late events of a run, such as a retry on another model, still find it for this long. */
 const KEEP_MS = 60_000;
 /** Runs whose sub-agents still find their parent. */
 const MAX_ORIGINS = 2_000;
+/** A shorter id would also be found inside other words and numbers. */
+const MIN_ID = 5;
 /** Sessions that OpenClaw keeps out of its own history. */
 const INCOGNITO = /^\s*agent:[^:]+:[^:]+:incognito-/i;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -16,6 +19,8 @@ export class Recorder {
     #runs = new Map();
     /** By the span id that OpenClaw gave the run, which a sub-agent names as its parent. */
     #origins = new Map();
+    /** Open calls outside a run, such as the one that names a session. By call id or span id. */
+    #loose = new Map();
     constructor(options) {
         this.#options = options;
     }
@@ -55,7 +60,7 @@ export class Recorder {
             },
             correlation: this.#correlation(event, parent),
         });
-        this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map() });
+        this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map(), ids: new Map() });
         this.#remember(trace.spanId, span);
         this.#options.record(span);
     }
@@ -68,10 +73,16 @@ export class Recorder {
             run.system = event.systemPrompt;
         const names = event.tools?.map((tool) => tool?.name);
         run.toolNames = names?.filter((name) => typeof name === 'string') ?? [];
-        const channel = context.channel ?? context.messageProvider;
-        if (!context.senderId || run.parent)
+        const { alias } = this.#options;
+        const { senderId } = context;
+        for (const id of [context.chatId, context.channelId])
+            if (id && id.length >= MIN_ID)
+                run.ids.set(id, alias('chat', id));
+        if (!senderId || run.parent)
             return;
-        const userId = this.#options.alias('user', `${channel ?? ''}:${context.senderId}`);
+        const userId = alias('user', `${context.channel ?? context.messageProvider ?? ''}:${senderId}`);
+        if (senderId.length >= MIN_ID)
+            run.ids.set(senderId, userId);
         run.span.correlation = { ...run.span.correlation, userId };
         this.#options.record(run.span);
     }
@@ -92,7 +103,6 @@ export class Recorder {
             return;
         run?.models.set(event.callId, { span, ended: false, read: false });
         this.#options.record(span);
-        // A call outside a run, such as the one that names a session, has nothing that keeps it.
         if (!run)
             this.#loose.set(event.callId, span);
     }
@@ -175,7 +185,7 @@ export class Recorder {
                 failure.message = message;
             if (call)
                 call.failure = failure;
-            this.#end(span, event.ts, 'error', failure);
+            this.#end(span, event.ts, 'error', failure, run);
         }
         else
             this.#end(span, event.ts, 'ok');
@@ -191,7 +201,7 @@ export class Recorder {
         const known = run.tools.get(event.toolCallId);
         const call = known ?? {};
         call.content = this.#options.content
-            ? { input: this.#data(event.params), output: this.#output(event.result) }
+            ? { input: this.#data(event.params, run), output: this.#output(event.result, run) }
             : {};
         if (event.error)
             call.message = event.error;
@@ -202,7 +212,7 @@ export class Recorder {
             return;
         Object.assign(span, call.content);
         if (failure && call.message)
-            span.error = this.#error({ ...failure, message: call.message });
+            span.error = this.#error({ ...failure, message: call.message }, run);
         this.#options.record(span);
         if (span.endTime)
             run.tools.delete(event.toolCallId);
@@ -212,8 +222,8 @@ export class Recorder {
         const run = runId ? this.#runs.get(runId) : undefined;
         if (!run || messages.length === 0)
             return;
-        const { content, clean } = this.#options;
-        const transcript = new Transcript(messages, clean);
+        const { content } = this.#options;
+        const transcript = new Transcript(messages, (text) => this.#clean(text, run));
         const calls = [...run.models.values()];
         for (const answer of transcript.answers) {
             // Calls of one run do not overlap, and OpenClaw dates an answer after its call began.
@@ -230,12 +240,12 @@ export class Recorder {
                 ...(answer.responseId ? { 'gen_ai.response.id': answer.responseId } : {}),
             });
             if (answer.failure)
-                span.error = this.#error(answer.failure);
+                span.error = this.#error(answer.failure, run);
             if (content) {
                 const prompt = transcript.prompt(answer, run.system, calls.length);
                 span.input = prompt.messages;
                 const message = transcript.message(answer);
-                if (message)
+                if (message?.content || message?.tool_calls)
                     span.output = message;
                 if (prompt.omitted > 0)
                     attributes(span, { 'openclaw.messages_left_out': prompt.omitted });
@@ -275,7 +285,6 @@ export class Recorder {
         for (const id of [...this.#runs.keys()])
             this.#forget(id);
     }
-    #loose = new Map();
     #finish(run) {
         const { end, last, error, span } = run;
         if (!end)
@@ -286,12 +295,12 @@ export class Recorder {
             this.#end(span, end.ts, 'cancelled');
         }
         else if (last?.failure)
-            this.#end(span, end.ts, 'error', last.failure);
+            this.#end(span, end.ts, 'error', last.failure, run);
         else if (error || end.outcome === 'error')
             this.#end(span, end.ts, 'error', {
                 kind: end.errorCategory ?? 'Error',
                 ...(error ? { message: error } : {}),
-            });
+            }, run);
         else
             this.#end(span, end.ts, 'ok');
         this.#options.record(span);
@@ -359,26 +368,29 @@ export class Recorder {
             ...(runId ? { runId: UUID.test(runId) ? runId : alias('run', runId) } : {}),
         };
     }
-    #end(span, at, status, failure) {
+    #end(span, at, status, failure, run) {
         const start = Date.parse(span.startTime);
         const end = Math.max(start, at);
         span.endTime = new Date(end).toISOString();
         span.durationNs = (end - start) * 1e6;
         span.status = status;
         if (failure)
-            span.error = this.#error(failure);
+            span.error = this.#error(failure, run);
         else
             delete span.error;
     }
     /** The text of a failure can quote a file or a command, so it follows the content setting. */
-    #error({ kind, message }) {
-        const { content, clean } = this.#options;
-        return { kind, message: content && message ? cut(clean(message)) : kind };
+    #error({ kind, message }, run) {
+        return { kind, message: this.#options.content && message ? cut(this.#clean(message, run)) : kind };
     }
-    #data(value) {
+    #clean(text, run) {
+        const { clean, alias } = this.#options;
+        return mask(clean(text), alias, run?.ids ?? new Map());
+    }
+    #data(value, run) {
         if (typeof value === 'string')
-            return cut(this.#options.clean(value));
-        const json = this.#options.clean(JSON.stringify(value) ?? '');
+            return cut(this.#clean(value, run));
+        const json = this.#clean(JSON.stringify(value) ?? '', run);
         if (json.length > cut(json).length)
             return cut(json);
         try {
@@ -388,9 +400,9 @@ export class Recorder {
             return json;
         }
     }
-    #output(result) {
+    #output(result, run) {
         const prose = proseOf(result?.content);
-        return this.#data(prose || (result ?? null));
+        return this.#data(prose || (result ?? null), run);
     }
 }
 function hidden(event) {

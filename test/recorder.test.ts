@@ -307,6 +307,55 @@ test('ids of a chat stay out, and an incognito session leaves nothing', () => {
   assert.equal(spans.size, 0)
 })
 
+test('texts lose the ids of the chat and the block that names the sender', () => {
+  const { recorder, span } = setup({
+    alias: (prefix, value) => `${prefix}<${[...value].reverse().join('')}>`,
+  })
+  const key = 'agent:main:telegram:group:-100987654321'
+  recorder.runStarted({ ...start(0, 1), sessionKey: key })
+  recorder.prompt(
+    { systemPrompt: `Runtime: agent=main | session=${key} | main=agent:main:main` },
+    { runId: RUN, senderId: '4477001122', chatId: '-100987654321', channel: 'telegram' },
+  )
+  recorder.modelStarted({ ...call(1, 10, 2), sessionKey: key })
+  const tool = { ...scope, toolName: 'message', toolCallId: 'm', trace: trace(3, 50) }
+  recorder.toolStarted({ ...tool, ts: T0 + 20 })
+  recorder.toolContent({
+    runId: RUN,
+    toolCallId: 'm',
+    params: { target: '4477001122' },
+    error: 'no 4477001122',
+  })
+  recorder.toolEnded({ ...tool, ts: T0 + 22, errorCategory: 'Error' })
+  const block = 'Conversation info: ⟦openclaw:ctx⟧\n```json\n{"sender":{"name":"Priya"}}\n```\n\n'
+  const context = (text: string) => ({
+    role: 'custom',
+    customType: 'openclaw.runtime-context',
+    content: `${block}${text}`,
+    details: { fragments: [{ text: block }, { text }] },
+  })
+  recorder.agentEnded({
+    runId: RUN,
+    messages: [
+      { role: 'user', content: `${block}hello` },
+      context('## Watched Sessions'),
+      context('[Internal task completion event]\nresult: 42'),
+      answer(11, [said('Hi.')]),
+    ],
+  })
+  recorder.runEnded(end(40))
+  const all = JSON.stringify([span(1), span(2), span(3)])
+  assert.doesNotMatch(all, /4477001122|100987654321|Priya|Watched/)
+  const thread = span(1).correlation.threadId ?? ''
+  assert.deepEqual(span(2).input, [
+    { role: 'system', content: `Runtime: agent=main | session=${thread} | main=agent:main:main` },
+    { role: 'user', content: 'hello' },
+    { role: 'system', content: '[Internal task completion event]\nresult: 42', name: 'task_result' },
+  ])
+  assert.deepEqual(span(3).input, { target: span(1).correlation.userId })
+  assert.equal(span(1).input, 'hello')
+})
+
 test('the oldest messages of a long prompt are left out and counted', () => {
   const { recorder, span } = setup()
   recorder.runStarted(start(0, 1))

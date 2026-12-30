@@ -1,5 +1,5 @@
 import type { Correlation, Span, SpanKind, SpanStatus } from 'mcpd-sdk'
-import type { Alias } from './identity.ts'
+import { type Alias, mask } from './identity.ts'
 import { type Answer, cut, proseOf, Transcript } from './transcript.ts'
 import { costOf, type Tokens, usageOf } from './usage.ts'
 
@@ -70,6 +70,8 @@ export interface PromptContext {
   runId?: string
   sessionKey?: string
   senderId?: string
+  chatId?: string
+  channelId?: string
   channel?: string
   messageProvider?: string
 }
@@ -98,6 +100,8 @@ interface Run {
   parent: Origin | undefined
   models: Map<string, ModelCall>
   tools: Map<string, ToolCall>
+  /** The ids of the chat and the sender, with their stand-ins. */
+  ids: Map<string, string>
   system?: string
   toolNames?: string[]
   end?: RunEnd
@@ -125,6 +129,9 @@ export interface RecorderOptions {
 const KEEP_MS = 60_000
 /** Runs whose sub-agents still find their parent. */
 const MAX_ORIGINS = 2_000
+
+/** A shorter id would also be found inside other words and numbers. */
+const MIN_ID = 5
 
 /** Sessions that OpenClaw keeps out of its own history. */
 const INCOGNITO = /^\s*agent:[^:]+:[^:]+:incognito-/i
@@ -180,7 +187,7 @@ export class Recorder {
       },
       correlation: this.#correlation(event, parent),
     })
-    this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map() })
+    this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map(), ids: new Map() })
     this.#remember(trace.spanId, span)
     this.#options.record(span)
   }
@@ -192,9 +199,13 @@ export class Recorder {
     if (event.systemPrompt !== undefined) run.system = event.systemPrompt
     const names = event.tools?.map((tool) => (tool as { name?: unknown } | null)?.name)
     run.toolNames = names?.filter((name) => typeof name === 'string') ?? []
-    const channel = context.channel ?? context.messageProvider
-    if (!context.senderId || run.parent) return
-    const userId = this.#options.alias('user', `${channel ?? ''}:${context.senderId}`)
+    const { alias } = this.#options
+    const { senderId } = context
+    for (const id of [context.chatId, context.channelId])
+      if (id && id.length >= MIN_ID) run.ids.set(id, alias('chat', id))
+    if (!senderId || run.parent) return
+    const userId = alias('user', `${context.channel ?? context.messageProvider ?? ''}:${senderId}`)
+    if (senderId.length >= MIN_ID) run.ids.set(senderId, userId)
     run.span.correlation = { ...run.span.correlation, userId }
     this.#options.record(run.span)
   }
@@ -283,7 +294,7 @@ export class Recorder {
       const message = call?.message ?? event.reason
       if (message) failure.message = message
       if (call) call.failure = failure
-      this.#end(span, event.ts, 'error', failure)
+      this.#end(span, event.ts, 'error', failure, run)
     } else this.#end(span, event.ts, 'ok')
     this.#options.record(span)
     if (call?.content && event.toolCallId) run?.tools.delete(event.toolCallId)
@@ -296,14 +307,14 @@ export class Recorder {
     const known = run.tools.get(event.toolCallId)
     const call = known ?? {}
     call.content = this.#options.content
-      ? { input: this.#data(event.params), output: this.#output(event.result) }
+      ? { input: this.#data(event.params, run), output: this.#output(event.result, run) }
       : {}
     if (event.error) call.message = event.error
     if (!known) run.tools.set(event.toolCallId, call)
     const { span, failure } = call
     if (!span) return
     Object.assign(span, call.content)
-    if (failure && call.message) span.error = this.#error({ ...failure, message: call.message })
+    if (failure && call.message) span.error = this.#error({ ...failure, message: call.message }, run)
     this.#options.record(span)
     if (span.endTime) run.tools.delete(event.toolCallId)
   }
@@ -312,8 +323,8 @@ export class Recorder {
   transcript(runId: string | undefined, messages: readonly unknown[]): void {
     const run = runId ? this.#runs.get(runId) : undefined
     if (!run || messages.length === 0) return
-    const { content, clean } = this.#options
-    const transcript = new Transcript(messages, clean)
+    const { content } = this.#options
+    const transcript = new Transcript(messages, (text) => this.#clean(text, run))
     const calls = [...run.models.values()]
     for (const answer of transcript.answers) {
       // Calls of one run do not overlap, and OpenClaw dates an answer after its call began.
@@ -327,7 +338,7 @@ export class Recorder {
         ...(answer.stopReason ? { 'gen_ai.response.finish_reasons': [answer.stopReason] } : {}),
         ...(answer.responseId ? { 'gen_ai.response.id': answer.responseId } : {}),
       })
-      if (answer.failure) span.error = this.#error(answer.failure)
+      if (answer.failure) span.error = this.#error(answer.failure, run)
       if (content) {
         const prompt = transcript.prompt(answer, run.system, calls.length)
         span.input = prompt.messages
@@ -372,12 +383,18 @@ export class Recorder {
     if (end.outcome === 'aborted' || end.outcome === 'timed_out' || last?.stopReason === 'aborted') {
       if (end.outcome === 'timed_out') attributes(span, { 'openclaw.ended_by': 'timed_out' })
       this.#end(span, end.ts, 'cancelled')
-    } else if (last?.failure) this.#end(span, end.ts, 'error', last.failure)
+    } else if (last?.failure) this.#end(span, end.ts, 'error', last.failure, run)
     else if (error || end.outcome === 'error')
-      this.#end(span, end.ts, 'error', {
-        kind: end.errorCategory ?? 'Error',
-        ...(error ? { message: error } : {}),
-      })
+      this.#end(
+        span,
+        end.ts,
+        'error',
+        {
+          kind: end.errorCategory ?? 'Error',
+          ...(error ? { message: error } : {}),
+        },
+        run,
+      )
     else this.#end(span, end.ts, 'ok')
     this.#options.record(span)
   }
@@ -456,25 +473,29 @@ export class Recorder {
     }
   }
 
-  #end(span: Span, at: number, status: SpanStatus, failure?: Failure): void {
+  #end(span: Span, at: number, status: SpanStatus, failure?: Failure, run?: Run): void {
     const start = Date.parse(span.startTime)
     const end = Math.max(start, at)
     span.endTime = new Date(end).toISOString()
     span.durationNs = (end - start) * 1e6
     span.status = status
-    if (failure) span.error = this.#error(failure)
+    if (failure) span.error = this.#error(failure, run)
     else delete span.error
   }
 
   /** The text of a failure can quote a file or a command, so it follows the content setting. */
-  #error({ kind, message }: Failure): { kind: string; message: string } {
-    const { content, clean } = this.#options
-    return { kind, message: content && message ? cut(clean(message)) : kind }
+  #error({ kind, message }: Failure, run: Run | undefined): { kind: string; message: string } {
+    return { kind, message: this.#options.content && message ? cut(this.#clean(message, run)) : kind }
   }
 
-  #data(value: unknown): unknown {
-    if (typeof value === 'string') return cut(this.#options.clean(value))
-    const json = this.#options.clean(JSON.stringify(value) ?? '')
+  #clean(text: string, run: Run | undefined): string {
+    const { clean, alias } = this.#options
+    return mask(clean(text), alias, run?.ids ?? new Map())
+  }
+
+  #data(value: unknown, run: Run): unknown {
+    if (typeof value === 'string') return cut(this.#clean(value, run))
+    const json = this.#clean(JSON.stringify(value) ?? '', run)
     if (json.length > cut(json).length) return cut(json)
     try {
       return JSON.parse(json) as unknown
@@ -483,9 +504,9 @@ export class Recorder {
     }
   }
 
-  #output(result: unknown): unknown {
+  #output(result: unknown, run: Run): unknown {
     const prose = proseOf((result as { content?: unknown } | null | undefined)?.content)
-    return this.#data(prose || (result ?? null))
+    return this.#data(prose || (result ?? null), run)
   }
 }
 

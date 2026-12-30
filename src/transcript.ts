@@ -22,6 +22,13 @@ const MAX_TEXT = 256 * 1024
 /** The largest sum of the prompts that one turn records. Each call repeats what the calls before it sent. */
 const MAX_TURN_PROMPTS = 8 * 1024 * 1024
 
+/** OpenClaw sends this message with each turn. It names the sender, the chat and other sessions. */
+const TURN_CONTEXT = 'openclaw.runtime-context'
+/** The part of it that brings the result of a sub-agent. */
+const TASK_RESULT = '[Internal task completion event]'
+/** A block that OpenClaw puts around a message, with the names of the people in the chat. */
+const CONTEXT_BLOCK = /^.*⟦openclaw:ctx⟧[ \t]*\r?\n(?:```json\r?\n[\s\S]*?\r?\n```|(?:.+(?:\r?\n|$))*)\s*/gm
+
 type Fields = Record<string, unknown>
 
 function fields(value: unknown): Fields {
@@ -104,7 +111,7 @@ export class Transcript {
   }
 
   #text(value: string): string {
-    return cut(this.#clean(value))
+    return cut(this.#clean(value.replace(CONTEXT_BLOCK, '')))
   }
 
   #convert(index: number): ChatMessage | undefined {
@@ -128,6 +135,7 @@ export class Transcript {
         return { role: 'tool', content, ...(name ? { name } : {}), ...(id ? { tool_call_id: id } : {}) }
       }
       case 'custom':
+        if (message.customType === TURN_CONTEXT) return this.#taskResult(message)
         return { role: 'system', content, name: text(message.customType) ?? 'custom' }
       case 'branchSummary':
       case 'compactionSummary':
@@ -140,6 +148,16 @@ export class Transcript {
       default:
         return undefined
     }
+  }
+
+  #taskResult(message: Fields): ChatMessage | undefined {
+    const { fragments } = fields(message.details)
+    if (!Array.isArray(fragments)) return undefined
+    const results = fragments
+      .map((fragment) => text(fields(fragment).text))
+      .filter((part) => part?.startsWith(TASK_RESULT))
+    if (results.length === 0) return undefined
+    return { role: 'system', content: this.#text(results.join('\n\n')), name: 'task_result' }
   }
 
   #toolCalls(content: unknown): NonNullable<ChatMessage['tool_calls']> {
