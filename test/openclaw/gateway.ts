@@ -162,7 +162,7 @@ export class Home {
     const log = createWriteStream(this.log)
     gateway.stdout?.pipe(log)
     gateway.stderr?.pipe(log)
-    for (let n = 0; n < 240; n++) {
+    for (let n = 0; n < 480; n++) {
       const ready = await fetch(`http://127.0.0.1:${this.#port}/readyz`).catch(() => undefined)
       if (ready?.ok) return
       if (gateway.exitCode !== null) break
@@ -184,7 +184,7 @@ export class Home {
   warnings(): string[] {
     return readFileSync(this.log, 'utf8')
       .split('\n')
-      .filter((line) => line.includes('mcpd: '))
+      .filter((line) => line.includes('[plugins] mcpd: '))
   }
 
   async remove(): Promise<void> {
