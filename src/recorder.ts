@@ -139,6 +139,8 @@ export class Recorder {
   readonly #runs = new Map<string, Run>()
   /** By the span id that OpenClaw gave the run, which a sub-agent names as its parent. */
   readonly #origins = new Map<string, Origin>()
+  /** Open calls outside a run, such as the one that names a session. By call id or span id. */
+  readonly #loose = new Map<string, Span>()
 
   constructor(options: RecorderOptions) {
     this.#options = options
@@ -212,7 +214,6 @@ export class Recorder {
     if (!span) return
     run?.models.set(event.callId, { span, ended: false, read: false })
     this.#options.record(span)
-    // A call outside a run, such as the one that names a session, has nothing that keeps it.
     if (!run) this.#loose.set(event.callId, span)
   }
 
@@ -364,8 +365,6 @@ export class Recorder {
   close(): void {
     for (const id of [...this.#runs.keys()]) this.#forget(id)
   }
-
-  readonly #loose = new Map<string, Span>()
 
   #finish(run: Run): void {
     const { end, last, error, span } = run
