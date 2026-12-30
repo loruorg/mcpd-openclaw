@@ -332,7 +332,7 @@ export class Recorder {
         const prompt = transcript.prompt(answer, run.system, calls.length)
         span.input = prompt.messages
         const message = transcript.message(answer)
-        if (message) span.output = message
+        if (message?.content || message?.tool_calls) span.output = message
         if (prompt.omitted > 0) attributes(span, { 'openclaw.messages_left_out': prompt.omitted })
         const question = run.span.input === undefined ? transcript.question(answer) : undefined
         if (question !== undefined) run.span.input = question
