@@ -1,0 +1,43 @@
+{
+  "id": "mcpd",
+  "name": "mcpd",
+  "description": "Records each agent run as a trace in mcpd: model calls, tool calls, sub-agents, prompts, tokens and cost.",
+  "categories": ["infrastructure"],
+  "homepage": "https://mcpd.sh/integrations/openclaw",
+  "privacyPolicyUrl": "https://mcpd.sh/privacy",
+  "termsOfServiceUrl": "https://mcpd.sh/terms",
+  "activation": { "onStartup": true },
+  "contracts": { "conversationAccess": ["read"] },
+  "configContracts": { "secretInputs": { "paths": [{ "path": "apiKey", "expected": "string" }] } },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "endpoint": { "type": "string" },
+      "apiKey": { "type": "string" },
+      "project": { "type": "string" },
+      "content": { "type": "boolean" }
+    }
+  },
+  "uiHints": {
+    "endpoint": {
+      "label": "Endpoint",
+      "help": "Where mcpd is. Default: MCPD_ENDPOINT, or http://localhost:4317.",
+      "placeholder": "http://localhost:4317"
+    },
+    "apiKey": {
+      "label": "Ingest key",
+      "help": "A key with the ingest scope. Default: MCPD_API_KEY. A daemon without keys needs none.",
+      "sensitive": true
+    },
+    "project": {
+      "label": "Project",
+      "help": "The mcpd project. Default: MCPD_PROJECT, or default.",
+      "placeholder": "default"
+    },
+    "content": {
+      "label": "Record prompts and answers",
+      "help": "Off: only timing, tokens, cost, models, tool names and the kind of each error leave this machine."
+    }
+  }
+}

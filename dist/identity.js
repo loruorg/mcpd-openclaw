@@ -1,0 +1,34 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const KEY_BYTES = 32;
+/**
+ * A chat id is often a phone number, and a plain hash of a phone number is found by trying them all.
+ * So the hash is keyed, and the key stays in OpenClaw's state folder.
+ */
+export function createAlias(stateDir, warn) {
+    const key = readKey(stateDir, warn);
+    return (prefix, value) => `${prefix}_${createHmac('sha256', key).update(value).digest('hex').slice(0, 16)}`;
+}
+function readKey(stateDir, warn) {
+    const folder = join(stateDir, 'mcpd');
+    const file = join(folder, 'alias.key');
+    try {
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        try {
+            writeFileSync(file, randomBytes(KEY_BYTES), { flag: 'wx', mode: 0o600 });
+        }
+        catch (error) {
+            if (error.code !== 'EEXIST')
+                throw error;
+        }
+        const key = readFileSync(file);
+        if (key.length === KEY_BYTES)
+            return key;
+        throw new Error(`${file} must hold ${KEY_BYTES} bytes. Delete it, and the plugin makes a new one`);
+    }
+    catch (error) {
+        warn(`chats and users get new stand-ins after a restart: ${error instanceof Error ? error.message : String(error)}`);
+        return randomBytes(KEY_BYTES);
+    }
+}

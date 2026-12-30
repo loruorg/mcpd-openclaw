@@ -1,0 +1,401 @@
+import { cut, proseOf, Transcript } from "./transcript.js";
+import { costOf, usageOf } from "./usage.js";
+/** Late events of a run, such as a retry on another model, still find it for this long. */
+const KEEP_MS = 60_000;
+/** Runs whose sub-agents still find their parent. */
+const MAX_ORIGINS = 2_000;
+/** Sessions that OpenClaw keeps out of its own history. */
+const INCOGNITO = /^\s*agent:[^:]+:[^:]+:incognito-/i;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/**
+ * Builds the spans of each run from OpenClaw's events. The diagnostic events give the order, the times
+ * and the tokens. The hooks give the texts, and can arrive before or after the event they belong to.
+ */
+export class Recorder {
+    #options;
+    #runs = new Map();
+    /** By the span id that OpenClaw gave the run, which a sub-agent names as its parent. */
+    #origins = new Map();
+    constructor(options) {
+        this.#options = options;
+    }
+    runStarted(event) {
+        if (hidden(event))
+            return;
+        const { runId, trace } = event;
+        if (!trace?.spanId)
+            return;
+        const known = this.#runs.get(runId);
+        if (known) {
+            // The run goes on after a failure, on the same model or on the next one.
+            clearTimeout(known.timer);
+            delete known.end;
+            delete known.last;
+            delete known.error;
+            const { endTime: _end, durationNs: _duration, error: _error, ...open } = known.span;
+            known.span = { ...open, status: 'unset' };
+            this.#remember(trace.spanId, known.span);
+            this.#options.record(known.span);
+            return;
+        }
+        const parent = trace.parentSpanId ? this.#origins.get(trace.parentSpanId) : undefined;
+        const { agentId, channel, trigger, harnessId } = event;
+        const tags = [channel, trigger === 'user' ? undefined : trigger].filter((tag) => tag !== undefined);
+        const span = this.#span('agent_run', parent ? (agentId ?? 'agent') : 'openclaw', event, {
+            spanId: trace.spanId,
+            ...(parent ? { parentSpanId: parent.spanId } : {}),
+            isRoot: parent === undefined,
+            entityKind: 'agent',
+            ...(agentId ? { entityId: agentId, entityName: agentId } : {}),
+            ...(parent || tags.length === 0 ? {} : { tags }),
+            attributes: {
+                ...(channel ? { 'openclaw.channel': channel } : {}),
+                ...(trigger ? { 'openclaw.trigger': trigger } : {}),
+                'openclaw.runtime': harnessId,
+            },
+            correlation: this.#correlation(event, parent),
+        });
+        this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map() });
+        this.#remember(trace.spanId, span);
+        this.#options.record(span);
+    }
+    /** The run is about to call the model. */
+    prompt(event, context) {
+        const run = context.runId ? this.#runs.get(context.runId) : undefined;
+        if (!run)
+            return;
+        if (event.systemPrompt !== undefined)
+            run.system = event.systemPrompt;
+        const names = event.tools?.map((tool) => tool?.name);
+        run.toolNames = names?.filter((name) => typeof name === 'string') ?? [];
+        const channel = context.channel ?? context.messageProvider;
+        if (!context.senderId || run.parent)
+            return;
+        const userId = this.#options.alias('user', `${channel ?? ''}:${context.senderId}`);
+        run.span.correlation = { ...run.span.correlation, userId };
+        this.#options.record(run.span);
+    }
+    modelStarted(event) {
+        if (hidden(event))
+            return;
+        const run = this.#runs.get(event.runId);
+        const span = this.#child('model_generation', 'model_call', event, run, {
+            model: event.model,
+            provider: event.provider,
+            attributes: {
+                ...(event.observationUnit === 'turn' ? { 'openclaw.covers': 'turn' } : {}),
+                ...(event.contextTokenBudget ? { 'openclaw.context_window': event.contextTokenBudget } : {}),
+                ...(run?.toolNames?.length ? { 'openclaw.tools': run.toolNames } : {}),
+            },
+        });
+        if (!span)
+            return;
+        run?.models.set(event.callId, { span, ended: false, read: false });
+        this.#options.record(span);
+        // A call outside a run, such as the one that names a session, has nothing that keeps it.
+        if (!run)
+            this.#loose.set(event.callId, span);
+    }
+    modelEnded(event) {
+        const run = this.#runs.get(event.runId);
+        const call = run?.models.get(event.callId);
+        const span = call?.span ?? this.#loose.get(event.callId);
+        this.#loose.delete(event.callId);
+        if (!span)
+            return;
+        const usage = usageOf(event.usage);
+        const cost = usage ? costOf(event.usage) : undefined;
+        if (usage)
+            span.usage = usage;
+        if (cost)
+            span.cost = cost;
+        attributes(span, {
+            ...(event.responseModel ? { 'gen_ai.response.model': event.responseModel } : {}),
+            ...(event.timeToFirstByteMs === undefined
+                ? {}
+                : { 'mcpd.time_to_first_token_ms': event.timeToFirstByteMs }),
+        });
+        if (event.failureKind === 'aborted')
+            this.#end(span, event.ts, 'cancelled');
+        else if (event.errorCategory)
+            this.#end(span, event.ts, 'error', {
+                kind: event.failureKind ?? span.error?.kind ?? event.errorCategory,
+                ...(span.error ? { message: span.error.message } : {}),
+            });
+        else
+            this.#end(span, event.ts, 'ok');
+        this.#options.record(span);
+        if (call)
+            call.ended = true;
+        if (call?.read)
+            run?.models.delete(event.callId);
+    }
+    toolStarted(event) {
+        if (hidden(event))
+            return;
+        const run = event.runId ? this.#runs.get(event.runId) : undefined;
+        const remote = event.toolSource === 'mcp';
+        const span = this.#child(remote ? 'mcp_tool_call' : 'tool_call', event.toolName, event, run, {
+            entityKind: 'tool',
+            entityName: event.toolName,
+            attributes: {
+                ...(event.toolSource ? { 'openclaw.tool.source': event.toolSource } : {}),
+                ...(remote && event.toolOwner ? { 'mcp.server.name': event.toolOwner } : {}),
+            },
+        });
+        if (!span)
+            return;
+        if (run && event.toolCallId) {
+            const early = run.tools.get(event.toolCallId);
+            const call = early?.span ? { span } : { ...early, span };
+            Object.assign(span, call.content);
+            run.tools.set(event.toolCallId, call);
+        }
+        else
+            this.#loose.set(span.spanId, span);
+        this.#options.record(span);
+    }
+    toolEnded(event) {
+        const run = event.runId ? this.#runs.get(event.runId) : undefined;
+        const call = event.toolCallId ? run?.tools.get(event.toolCallId) : undefined;
+        const id = event.trace?.spanId ?? '';
+        const span = call?.span ?? this.#loose.get(id);
+        this.#loose.delete(id);
+        if (!span)
+            return;
+        const { terminalReason, deniedReason } = event;
+        if (terminalReason === 'cancelled' || terminalReason === 'timed_out') {
+            attributes(span, { 'openclaw.ended_by': terminalReason });
+            this.#end(span, event.ts, 'cancelled');
+        }
+        else if (deniedReason ?? event.errorCategory) {
+            const failure = { kind: deniedReason ?? event.errorCode ?? event.errorCategory ?? 'Error' };
+            const message = call?.message ?? event.reason;
+            if (message)
+                failure.message = message;
+            if (call)
+                call.failure = failure;
+            this.#end(span, event.ts, 'error', failure);
+        }
+        else
+            this.#end(span, event.ts, 'ok');
+        this.#options.record(span);
+        if (call?.content && event.toolCallId)
+            run?.tools.delete(event.toolCallId);
+    }
+    /** What a tool was given and what it answered. */
+    toolContent(event) {
+        const run = event.runId ? this.#runs.get(event.runId) : undefined;
+        if (!run || !event.toolCallId)
+            return;
+        const known = run.tools.get(event.toolCallId);
+        const call = known ?? {};
+        call.content = this.#options.content
+            ? { input: this.#data(event.params), output: this.#output(event.result) }
+            : {};
+        if (event.error)
+            call.message = event.error;
+        if (!known)
+            run.tools.set(event.toolCallId, call);
+        const { span, failure } = call;
+        if (!span)
+            return;
+        Object.assign(span, call.content);
+        if (failure && call.message)
+            span.error = this.#error({ ...failure, message: call.message });
+        this.#options.record(span);
+        if (span.endTime)
+            run.tools.delete(event.toolCallId);
+    }
+    /** The transcript of the session, at the end of a run or before OpenClaw shortens it. */
+    transcript(runId, messages) {
+        const run = runId ? this.#runs.get(runId) : undefined;
+        if (!run || messages.length === 0)
+            return;
+        const { content, clean } = this.#options;
+        const transcript = new Transcript(messages, clean);
+        const calls = [...run.models.values()];
+        for (const answer of transcript.answers) {
+            // Calls of one run do not overlap, and OpenClaw dates an answer after its call began.
+            const call = calls.findLast(({ span }) => Date.parse(span.startTime) - 50 <= answer.at);
+            if (!call)
+                continue;
+            run.last = answer;
+            if (call.read)
+                continue;
+            call.read = true;
+            const { span } = call;
+            attributes(span, {
+                ...(answer.stopReason ? { 'gen_ai.response.finish_reasons': [answer.stopReason] } : {}),
+                ...(answer.responseId ? { 'gen_ai.response.id': answer.responseId } : {}),
+            });
+            if (answer.failure)
+                span.error = this.#error(answer.failure);
+            if (content) {
+                const prompt = transcript.prompt(answer, run.system, calls.length);
+                span.input = prompt.messages;
+                const message = transcript.message(answer);
+                if (message)
+                    span.output = message;
+                if (prompt.omitted > 0)
+                    attributes(span, { 'openclaw.messages_left_out': prompt.omitted });
+                const question = run.span.input === undefined ? transcript.question(answer) : undefined;
+                if (question !== undefined)
+                    run.span.input = question;
+                if (message?.content)
+                    run.span.output = message.content;
+            }
+            this.#options.record(span);
+        }
+        for (const [id, call] of run.models)
+            if (call.read && call.ended)
+                run.models.delete(id);
+    }
+    /** The agent is done. OpenClaw can still retry the run. */
+    agentEnded(event) {
+        this.transcript(event.runId, event.messages);
+        const run = event.runId ? this.#runs.get(event.runId) : undefined;
+        if (!run)
+            return;
+        if (event.error)
+            run.error = event.error;
+        this.#finish(run);
+    }
+    runEnded(event) {
+        const run = this.#runs.get(event.runId);
+        if (!run)
+            return;
+        run.end = event;
+        this.#finish(run);
+        clearTimeout(run.timer);
+        run.timer = setTimeout(() => this.#forget(event.runId), KEEP_MS).unref();
+    }
+    /** Close what is still open, because no more events come. */
+    close() {
+        for (const id of [...this.#runs.keys()])
+            this.#forget(id);
+    }
+    #loose = new Map();
+    #finish(run) {
+        const { end, last, error, span } = run;
+        if (!end)
+            return;
+        if (end.outcome === 'aborted' || end.outcome === 'timed_out' || last?.stopReason === 'aborted') {
+            if (end.outcome === 'timed_out')
+                attributes(span, { 'openclaw.ended_by': 'timed_out' });
+            this.#end(span, end.ts, 'cancelled');
+        }
+        else if (last?.failure)
+            this.#end(span, end.ts, 'error', last.failure);
+        else if (error || end.outcome === 'error')
+            this.#end(span, end.ts, 'error', {
+                kind: end.errorCategory ?? 'Error',
+                ...(error ? { message: error } : {}),
+            });
+        else
+            this.#end(span, end.ts, 'ok');
+        this.#options.record(span);
+    }
+    #forget(runId) {
+        const run = this.#runs.get(runId);
+        if (!run)
+            return;
+        clearTimeout(run.timer);
+        this.#runs.delete(runId);
+        const at = run.end?.ts ?? Date.now();
+        const open = [...run.models.values(), ...run.tools.values()].map(({ span }) => span);
+        for (const span of [...open, run.span]) {
+            if (!span || span.endTime)
+                continue;
+            this.#end(span, at, 'cancelled');
+            this.#options.record(span);
+        }
+    }
+    #remember(spanId, span) {
+        this.#origins.set(spanId, { spanId: span.spanId, correlation: span.correlation });
+        if (this.#origins.size <= MAX_ORIGINS)
+            return;
+        const oldest = this.#origins.keys().next().value;
+        if (oldest !== undefined)
+            this.#origins.delete(oldest);
+    }
+    #child(kind, name, event, run, rest) {
+        const { spanId, parentSpanId } = event.trace ?? {};
+        if (!spanId)
+            return undefined;
+        const parent = run?.span ?? (parentSpanId ? this.#origins.get(parentSpanId) : undefined);
+        return this.#span(kind, name, event, {
+            spanId,
+            ...(parent ? { parentSpanId: parent.spanId } : {}),
+            isRoot: parent === undefined,
+            correlation: parent?.correlation ?? this.#correlation(event, undefined),
+            ...rest,
+        });
+    }
+    #span(kind, name, event, rest) {
+        const startTime = new Date(event.ts).toISOString();
+        return {
+            traceId: event.trace?.traceId ?? '',
+            kind,
+            name,
+            status: 'unset',
+            startTime,
+            receivedAt: startTime,
+            isEvent: false,
+            ...rest,
+        };
+    }
+    /** A sub-agent has its own session, and belongs to the chat and the user of the run that started it. */
+    #correlation(event, parent) {
+        const { runId, sessionId, sessionKey } = event;
+        const { alias, project } = this.#options;
+        const thread = parent?.correlation.threadId ?? (sessionKey ? alias('chat', sessionKey) : undefined);
+        const user = parent?.correlation.userId;
+        return {
+            project,
+            ...(sessionId ? { sessionId: UUID.test(sessionId) ? sessionId : alias('session', sessionId) } : {}),
+            ...(thread ? { threadId: thread } : {}),
+            ...(user ? { userId: user } : {}),
+            ...(runId ? { runId: UUID.test(runId) ? runId : alias('run', runId) } : {}),
+        };
+    }
+    #end(span, at, status, failure) {
+        const start = Date.parse(span.startTime);
+        const end = Math.max(start, at);
+        span.endTime = new Date(end).toISOString();
+        span.durationNs = (end - start) * 1e6;
+        span.status = status;
+        if (failure)
+            span.error = this.#error(failure);
+        else
+            delete span.error;
+    }
+    /** The text of a failure can quote a file or a command, so it follows the content setting. */
+    #error({ kind, message }) {
+        const { content, clean } = this.#options;
+        return { kind, message: content && message ? cut(clean(message)) : kind };
+    }
+    #data(value) {
+        if (typeof value === 'string')
+            return cut(this.#options.clean(value));
+        const json = this.#options.clean(JSON.stringify(value) ?? '');
+        if (json.length > cut(json).length)
+            return cut(json);
+        try {
+            return JSON.parse(json);
+        }
+        catch {
+            return json;
+        }
+    }
+    #output(result) {
+        const prose = proseOf(result?.content);
+        return this.#data(prose || (result ?? null));
+    }
+}
+function hidden(event) {
+    return event.sessionKey !== undefined && INCOGNITO.test(event.sessionKey);
+}
+function attributes(span, more) {
+    span.attributes = { ...span.attributes, ...more };
+}
