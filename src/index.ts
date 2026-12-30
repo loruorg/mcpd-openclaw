@@ -70,7 +70,6 @@ export default definePluginEntry({
     )
     api.on('llm_input', (event, context) => recorder.prompt(event, context))
     api.on('after_tool_call', (event) => recorder.toolContent(event))
-    api.on('before_compaction', (event, context) => recorder.transcript(context.runId, event.messages ?? []))
     api.on('agent_end', (event) => recorder.agentEnded(event))
 
     let closing: Promise<void> | undefined

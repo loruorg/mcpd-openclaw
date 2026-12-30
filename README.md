@@ -44,6 +44,10 @@ A setting wins over its variable. The variables belong in the environment of the
 
 The plugin needs OpenClaw's diagnostic events. They are on unless `diagnostics.enabled` is `false`.
 
+OpenClaw also has an OpenTelemetry plugin that can send to mcpd.
+[The guide](https://mcpd.sh/integrations/openclaw) compares the two. Use one of them for a project: with both, mcpd
+counts the tokens of each turn twice.
+
 ## What it records
 
 One turn of the agent is one trace.
@@ -58,15 +62,23 @@ One turn of the agent is one trace.
 Turns of one chat share a thread, so mcpd shows them as a conversation. The trace ids are OpenClaw's own: the
 `traceId` in its logs finds the run in mcpd.
 
-Two limits. When Claude Code or Codex runs the turn, OpenClaw sees that turn as one model call. And a prompt
-over 256 KB loses its oldest messages, which mcpd shows as `openclaw.messages_left_out`.
+Some things look different from what you may expect:
+
+- OpenClaw's own work around a turn, such as the notes it keeps before it shortens a session, is in the trace too,
+  with its tokens. It has no texts, because OpenClaw does not give them to plugins.
+- When OpenClaw shortens a session in the middle of a turn, the calls that it removed keep times, tokens and cost and
+  can lose their texts.
+- A prompt over 256 KB loses its oldest messages. `openclaw.messages_left_out` on the call says how many.
+- The tests use OpenClaw's built-in runtime. When Claude Code or Codex runs a turn, OpenClaw reports the whole turn as
+  [one model call](https://docs.openclaw.ai/gateway/opentelemetry/model-calls-and-metrics#model-call-observation-units).
 
 ## Privacy
 
 Data goes to your mcpd endpoint and nowhere else. The plugin has no telemetry.
 
 - Chat ids and sender ids are often phone numbers. mcpd gets a keyed hash in their place, and the key stays in
-  OpenClaw's state folder. The block with the sender's name that OpenClaw puts before a message is not recorded.
+  OpenClaw's state folder. The same stand-ins replace these ids in the recorded texts. The message in which OpenClaw
+  tells the model who wrote and in which chat is not recorded.
 - Secrets that OpenClaw knows how to redact are taken out before anything is sent.
 - `"content": false` leaves out prompts, answers, tool data and error texts. Times, tokens, cost, model names, tool
   names and error kinds stay.

@@ -204,6 +204,33 @@ test('a sub-agent and the turn after it stay in the trace of the run that starte
   assert.equal(span(8).correlation.sessionId, CHILD)
 })
 
+test('work of OpenClaw around a run stays in its trace', () => {
+  const { recorder, span } = setup()
+  recorder.runStarted(start(0, 1))
+  recorder.runEnded(end(10))
+  const key = 'agent:main:internal-session-effects:x'
+  const memory = { ...start(20, 7), runId: CHILD, sessionKey: key, sessionId: 'internal', trigger: 'memory' }
+  recorder.runStarted(memory)
+  recorder.modelStarted({ ...call(1, 30, 8), runId: 'title', trace: trace(8, 98) })
+  recorder.modelEnded({ ...call(1, 40, 8), runId: 'title', usage: USAGE, trace: trace(8, 98) })
+  assert.deepEqual([span(7).name, span(7).parentSpanId, span(7).isRoot], ['memory', id(1), false])
+  assert.equal(span(7).correlation.sessionId, SESSION)
+  assert.deepEqual([span(8).parentSpanId, span(8).status, span(8).usage?.outputTokens], [id(1), 'ok', 40])
+})
+
+test('answers of calls that follow each other at once go to their own call', () => {
+  const { recorder, span } = setup()
+  recorder.runStarted(start(0, 1))
+  for (const n of [1, 2, 3]) {
+    recorder.modelStarted(call(n, n * 10, 1 + n))
+    recorder.modelEnded(call(n, n * 10 + 9, 1 + n))
+  }
+  const answers = [1, 2, 3].map((n) => answer(n * 10, [said(`answer ${n}`)]))
+  recorder.agentEnded({ runId: RUN, messages: answers })
+  const outputs = [2, 3, 4].map((n) => (span(n).output as { content: string }).content)
+  assert.deepEqual(outputs, ['answer 1', 'answer 2', 'answer 3'])
+})
+
 test('a refused model call fails the run, and a retry on the next model repairs it', () => {
   const { recorder, span } = setup()
   recorder.runStarted(start(0, 1))

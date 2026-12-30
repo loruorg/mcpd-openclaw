@@ -9,6 +9,8 @@ const MAX_ORIGINS = 2_000;
 const MIN_ID = 5;
 /** Sessions that OpenClaw keeps out of its own history. */
 const INCOGNITO = /^\s*agent:[^:]+:[^:]+:incognito-/i;
+/** Sessions of OpenClaw's own work, such as the notes it keeps before it shortens a session. */
+const INTERNAL = /^\s*agent:[^:]+:internal-session-effects:/i;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /**
  * Builds the spans of each run from OpenClaw's events. The diagnostic events give the order, the times
@@ -19,6 +21,8 @@ export class Recorder {
     #runs = new Map();
     /** By the span id that OpenClaw gave the run, which a sub-agent names as its parent. */
     #origins = new Map();
+    /** The first run of each trace. OpenClaw's own work around a run names a parent that no event tells of. */
+    #first = new Map();
     /** Open calls outside a run, such as the one that names a session. By call id or span id. */
     #loose = new Map();
     constructor(options) {
@@ -43,10 +47,13 @@ export class Recorder {
             this.#options.record(known.span);
             return;
         }
-        const parent = trace.parentSpanId ? this.#origins.get(trace.parentSpanId) : undefined;
         const { agentId, channel, trigger, harnessId } = event;
+        const internal = event.sessionKey !== undefined && INTERNAL.test(event.sessionKey);
+        const parent = (trace.parentSpanId ? this.#origins.get(trace.parentSpanId) : undefined) ??
+            (internal ? this.#first.get(trace.traceId) : undefined);
+        const name = internal ? (trigger ?? 'internal') : (agentId ?? 'agent');
         const tags = [channel, trigger === 'user' ? undefined : trigger].filter((tag) => tag !== undefined);
-        const span = this.#span('agent_run', parent ? (agentId ?? 'agent') : 'openclaw', event, {
+        const span = this.#span('agent_run', parent ? name : 'openclaw', event, {
             spanId: trace.spanId,
             ...(parent ? { parentSpanId: parent.spanId } : {}),
             isRoot: parent === undefined,
@@ -62,6 +69,8 @@ export class Recorder {
         });
         this.#runs.set(runId, { span, parent, models: new Map(), tools: new Map(), ids: new Map() });
         this.#remember(trace.spanId, span);
+        if (!parent && !this.#first.has(trace.traceId))
+            keep(this.#first, trace.traceId, span);
         this.#options.record(span);
     }
     /** The run is about to call the model. */
@@ -217,17 +226,14 @@ export class Recorder {
         if (span.endTime)
             run.tools.delete(event.toolCallId);
     }
-    /** The transcript of the session, at the end of a run or before OpenClaw shortens it. */
-    transcript(runId, messages) {
-        const run = runId ? this.#runs.get(runId) : undefined;
-        if (!run || messages.length === 0)
-            return;
+    /** Give each model call its texts from the transcript of the session. */
+    #read(run, messages) {
         const { content } = this.#options;
         const transcript = new Transcript(messages, (text) => this.#clean(text, run));
         const calls = [...run.models.values()];
         for (const answer of transcript.answers) {
             // Calls of one run do not overlap, and OpenClaw dates an answer after its call began.
-            const call = calls.findLast(({ span }) => Date.parse(span.startTime) - 50 <= answer.at);
+            const call = calls.findLast(({ span }) => Date.parse(span.startTime) <= answer.at);
             if (!call)
                 continue;
             run.last = answer;
@@ -263,10 +269,10 @@ export class Recorder {
     }
     /** The agent is done. OpenClaw can still retry the run. */
     agentEnded(event) {
-        this.transcript(event.runId, event.messages);
         const run = event.runId ? this.#runs.get(event.runId) : undefined;
         if (!run)
             return;
+        this.#read(run, event.messages);
         if (event.error)
             run.error = event.error;
         this.#finish(run);
@@ -321,18 +327,13 @@ export class Recorder {
         }
     }
     #remember(spanId, span) {
-        this.#origins.set(spanId, { spanId: span.spanId, correlation: span.correlation });
-        if (this.#origins.size <= MAX_ORIGINS)
-            return;
-        const oldest = this.#origins.keys().next().value;
-        if (oldest !== undefined)
-            this.#origins.delete(oldest);
+        keep(this.#origins, spanId, span);
     }
     #child(kind, name, event, run, rest) {
-        const { spanId, parentSpanId } = event.trace ?? {};
-        if (!spanId)
+        const { spanId, traceId, parentSpanId } = event.trace ?? {};
+        if (!spanId || !traceId)
             return undefined;
-        const parent = run?.span ?? (parentSpanId ? this.#origins.get(parentSpanId) : undefined);
+        const parent = run?.span ?? this.#origins.get(parentSpanId ?? '') ?? this.#first.get(traceId);
         return this.#span(kind, name, event, {
             spanId,
             ...(parent ? { parentSpanId: parent.spanId } : {}),
@@ -358,11 +359,13 @@ export class Recorder {
     #correlation(event, parent) {
         const { runId, sessionId, sessionKey } = event;
         const { alias, project } = this.#options;
+        const internal = sessionKey !== undefined && INTERNAL.test(sessionKey);
+        const session = internal ? parent?.correlation.sessionId : sessionId;
         const thread = parent?.correlation.threadId ?? (sessionKey ? alias('chat', sessionKey) : undefined);
         const user = parent?.correlation.userId;
         return {
             project,
-            ...(sessionId ? { sessionId: UUID.test(sessionId) ? sessionId : alias('session', sessionId) } : {}),
+            ...(session ? { sessionId: UUID.test(session) ? session : alias('session', session) } : {}),
             ...(thread ? { threadId: thread } : {}),
             ...(user ? { userId: user } : {}),
             ...(runId ? { runId: UUID.test(runId) ? runId : alias('run', runId) } : {}),
@@ -404,6 +407,14 @@ export class Recorder {
         const prose = proseOf(result?.content);
         return this.#data(prose || (result ?? null), run);
     }
+}
+function keep(origins, id, { spanId, correlation }) {
+    origins.set(id, { spanId, correlation });
+    if (origins.size <= MAX_ORIGINS)
+        return;
+    const oldest = origins.keys().next().value;
+    if (oldest !== undefined)
+        origins.delete(oldest);
 }
 function hidden(event) {
     return event.sessionKey !== undefined && INCOGNITO.test(event.sessionKey);
